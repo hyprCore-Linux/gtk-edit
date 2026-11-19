@@ -1,6 +1,6 @@
 //! Main editor window: menus, tabs, panels, actions.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -31,7 +31,13 @@ pub struct EditorWindow {
     pub config: Rc<RefCell<Config>>,
     pub engine: Rc<PluginEngine>,
     pub groups: RefCell<Vec<Rc<TabNotebook>>>,
-    pub groups_box: gtk::Box,
+    /// Left documents | right document group. One child until Dual Pane is on.
+    pub groups_box: gtk::Paned,
+    dual_pane: gtk::Switch,
+    dual_row: gtk::Box,
+    /// Set while the right column is being removed so notebook signals
+    /// do not create a replacement tab.
+    columns_busy: Cell<bool>,
     pub active_group: RefCell<usize>,
     pub search: Rc<SearchBar>,
     pub side_panel: Panel,
@@ -97,6 +103,19 @@ impl EditorWindow {
             Some(&menu_icons.borrow()),
         );
         reveal.pack_controls(&header);
+        let dual_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        dual_row.set_valign(gtk::Align::Center);
+        dual_row.set_tooltip_text(Some("Dual panel (Ctrl+Alt+N)"));
+        dual_row.set_visible(cfg.ui.show_dual_panel);
+        let dual_label = gtk::Label::new(Some("Dual Panel"));
+        dual_label.add_css_class("dim-label");
+        let dual_pane = gtk::Switch::new();
+        dual_pane.set_valign(gtk::Align::Center);
+        dual_pane.set_tooltip_text(Some("Dual panel (Ctrl+Alt+N)"));
+        dual_pane.set_active(cfg.ui.dual_panel);
+        dual_row.append(&dual_label);
+        dual_row.append(&dual_pane);
+        header.pack_end(&dual_row);
         window.set_titlebar(Some(&header));
 
         let search = SearchBar::new();
@@ -110,13 +129,17 @@ impl EditorWindow {
         let statusbar = Statusbar::new();
         statusbar.root.set_visible(cfg.ui.statusbar_visible);
 
-        let groups_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        groups_box.set_homogeneous(true);
+        let groups_box = gtk::Paned::new(gtk::Orientation::Horizontal);
         groups_box.set_vexpand(true);
         groups_box.set_hexpand(true);
+        groups_box.set_resize_start_child(true);
+        groups_box.set_resize_end_child(true);
+        groups_box.set_shrink_start_child(true);
+        groups_box.set_shrink_end_child(true);
+        groups_box.set_wide_handle(true);
 
         let first = TabNotebook::new();
-        groups_box.append(&first.notebook);
+        groups_box.set_start_child(Some(&first.notebook));
 
         let center = gtk::Box::new(gtk::Orientation::Vertical, 0);
         center.set_hexpand(true);
@@ -154,6 +177,9 @@ impl EditorWindow {
             engine,
             groups: RefCell::new(vec![first]),
             groups_box,
+            dual_pane: dual_pane.clone(),
+            dual_row: dual_row.clone(),
+            columns_busy: Cell::new(false),
             active_group: RefCell::new(0),
             search,
             side_panel,
@@ -175,6 +201,31 @@ impl EditorWindow {
         }
 
         window.set_child(Some(&outer));
+
+        {
+            let ew = Rc::clone(&this);
+            dual_pane.connect_active_notify(move |sw| {
+                if ew.columns_busy.get() {
+                    return;
+                }
+                let on = sw.is_active();
+                {
+                    let mut c = ew.config.borrow_mut();
+                    c.ui.dual_panel = on;
+                    let _ = c.save();
+                }
+                if on {
+                    ew.open_two_columns();
+                } else {
+                    ew.close_columns_view();
+                }
+            });
+        }
+        if cfg.ui.show_dual_panel && cfg.ui.dual_panel {
+            this.open_two_columns();
+            // Restored files belong in the left column.
+            *this.active_group.borrow_mut() = 0;
+        }
 
         {
             let first_nb = this.groups.borrow()[0].clone();
@@ -439,6 +490,7 @@ impl EditorWindow {
             let tab_c = Rc::clone(tab);
             let focus = gtk::EventControllerFocus::new();
             focus.connect_enter(move |_| {
+                this.activate_group_for_tab(&tab_c);
                 this.sync_terminal_for_tab(&tab_c);
                 this.check_external_change(&tab_c);
             });
@@ -457,6 +509,9 @@ impl EditorWindow {
             let this = Rc::clone(&this);
             let nb_ptr = Rc::clone(nb);
             nb.set_on_plus(move || {
+                if this.columns_busy.get() {
+                    return;
+                }
                 for (i, g) in this.groups.borrow().iter().enumerate() {
                     if Rc::ptr_eq(g, &nb_ptr) {
                         *this.active_group.borrow_mut() = i;
@@ -469,6 +524,9 @@ impl EditorWindow {
 
         let nb_for_switch = Rc::clone(nb);
         nb.notebook.connect_switch_page(move |_, _, page_num| {
+            if this.columns_busy.get() {
+                return;
+            }
             // Capture page_num — during switch-page current_page() can still be old
             // (same idle pattern gtk-files uses for sync_chrome).
             // Never linger on the empty "+" page. Creation itself is handled by
@@ -866,13 +924,113 @@ impl EditorWindow {
         }
     }
 
+    fn activate_group_for_tab(&self, tab: &Rc<EditorTab>) {
+        for (i, group) in self.groups.borrow().iter().enumerate() {
+            if group
+                .tabs
+                .borrow()
+                .iter()
+                .any(|t| Rc::ptr_eq(t, tab))
+            {
+                *self.active_group.borrow_mut() = i;
+                return;
+            }
+        }
+    }
+
+    /// Right-hand column at half the width. Documents already open stay on the
+    /// left. The new column is its own tab group: new files and the "+" tab
+    /// land there once it is focused.
     pub fn new_tab_group(&self) {
+        self.open_two_columns();
+    }
+
+    pub fn open_two_columns(&self) {
+        if self.groups.borrow().len() >= 2 {
+            self.sync_two_columns_button(true);
+            self.place_groups_half();
+            return;
+        }
         let nb = TabNotebook::new();
         self.wire_notebook(&nb);
-        self.groups_box.append(&nb.notebook);
+        self.groups_box.set_end_child(Some(&nb.notebook));
         self.groups.borrow_mut().push(Rc::clone(&nb));
-        *self.active_group.borrow_mut() = self.groups.borrow().len() - 1;
-        self.new_tab();
+        *self.active_group.borrow_mut() = 1;
+        let tab = self.new_tab();
+        tab.view.grab_focus();
+        self.sync_two_columns_button(true);
+        self.place_groups_half();
+    }
+
+    /// Close the right column. Documents opened there move back to the left.
+    /// An untouched blank tab is dropped. The header switch is left as it is.
+    fn close_columns_view(&self) {
+        if self.groups.borrow().len() < 2 {
+            return;
+        }
+        self.columns_busy.set(true);
+        let (left, right) = {
+            let groups = self.groups.borrow();
+            (groups[0].clone(), groups[1].clone())
+        };
+        let tabs = right.tabs.borrow().clone();
+        right.tabs.borrow_mut().clear();
+        for tab in &tabs {
+            if let Some(page) = right.notebook.page_num(&tab.page) {
+                right.notebook.remove_page(Some(page));
+            }
+        }
+        *self.active_group.borrow_mut() = 0;
+        self.groups.borrow_mut().truncate(1);
+        self.groups_box.set_end_child(None::<&gtk::Widget>);
+        for tab in tabs {
+            if tab_has_work(&tab) {
+                left.add_tab(Rc::clone(&tab));
+            }
+        }
+        let mode = self.config.borrow().ui.notebook_show_tabs_mode.clone();
+        left.update_tabs_visibility(&mode);
+        if let Some(tab) = left.current() {
+            tab.view.grab_focus();
+        }
+        self.refresh_documents_panel();
+        self.update_statusbar();
+        self.columns_busy.set(false);
+    }
+
+    pub fn close_two_columns(&self) {
+        self.close_columns_view();
+        self.sync_two_columns_button(false);
+    }
+
+    pub fn side_by_side(&self) {
+        if !self.dual_row.is_visible() {
+            return;
+        }
+        let open = self.groups.borrow().len() < 2;
+        self.dual_pane.set_active(open);
+    }
+
+    fn sync_two_columns_button(&self, on: bool) {
+        if self.dual_pane.is_active() == on {
+            return;
+        }
+        let was = self.columns_busy.get();
+        self.columns_busy.set(true);
+        self.dual_pane.set_active(on);
+        self.columns_busy.set(was);
+    }
+
+    fn place_groups_half(&self) {
+        let paned = self.groups_box.clone();
+        glib::idle_add_local(move || {
+            let w = paned.width();
+            if w > 1 {
+                paned.set_position(w / 2);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     pub fn save_session_state(&self) {
@@ -1041,12 +1199,8 @@ fn build_menubar(
         "win.close-all",
         "window-close-symbolic",
     );
-    icons.append(
-        &docs,
-        "New Tab Group",
-        "win.new-tab-group",
-        "tab-new-symbolic",
-    );
+    // Check item: shows or hides the header switch. The switch is the second setting.
+    docs.append(Some("Dual Panel"), Some("win.show-dual-panel"));
     icons.append(
         &docs,
         "Previous Document",
@@ -1089,10 +1243,8 @@ fn install_accels(app: &gtk::Application) {
         ("app.quit", "<Ctrl>q"),
         ("win.undo", "<Ctrl>z"),
         ("win.redo", "<Ctrl><Shift>z"),
-        ("win.cut", "<Ctrl>x"),
-        ("win.copy", "<Ctrl>c"),
-        ("win.paste", "<Ctrl>v"),
-        ("win.select-all", "<Ctrl>a"),
+        // Cut/copy/paste/select-all stay on the focused widget. A window accel
+        // for these steals Ctrl+V from the find box (and every other entry).
         ("win.find", "<Ctrl>f"),
         ("win.find-next", "<Ctrl>g"),
         ("win.find-prev", "<Ctrl><Shift>g"),
@@ -1103,6 +1255,7 @@ fn install_accels(app: &gtk::Application) {
         ("win.print", "<Ctrl>p"),
         ("win.next-doc", "<Ctrl>Page_Down"),
         ("win.prev-doc", "<Ctrl>Page_Up"),
+        ("win.new-tab-group", "<Ctrl><Alt>n"),
         ("win.quick-open", "<Ctrl><Alt>o"),
         ("win.expand-snippet", "<Ctrl>b"),
     ];
@@ -1391,8 +1544,35 @@ fn install_actions(ew: &Rc<EditorWindow>) {
         }
     });
     add_action(win, ew, "new-tab-group", |ew| {
-        ew.new_tab_group();
+        ew.side_by_side();
     });
+    {
+        let show = ew.config.borrow().ui.show_dual_panel;
+        let action = gio::SimpleAction::new_stateful(
+            "show-dual-panel",
+            None,
+            &show.to_variant(),
+        );
+        let ew = Rc::clone(ew);
+        action.connect_change_state(move |action, state| {
+            let active = state.and_then(|s| s.get::<bool>()).unwrap_or(false);
+            ew.dual_row.set_visible(active);
+            {
+                let mut c = ew.config.borrow_mut();
+                c.ui.show_dual_panel = active;
+                let _ = c.save();
+            }
+            if active {
+                if ew.dual_pane.is_active() {
+                    ew.open_two_columns();
+                }
+            } else {
+                ew.close_columns_view();
+            }
+            action.set_state(&active.to_variant());
+        });
+        win.add_action(&action);
+    }
     add_action(win, ew, "next-doc", |ew| {
         let nb = ew.active_notebook();
         let n = nb.len() as i32;
@@ -1434,6 +1614,13 @@ fn install_actions(ew: &Rc<EditorWindow>) {
             .build();
         dialog.present();
     });
+}
+
+/// A document worth keeping when the right column closes.
+fn tab_has_work(tab: &EditorTab) -> bool {
+    tab.document.path().is_some()
+        || tab.document.is_modified()
+        || tab.document.buffer.char_count() > 0
 }
 
 fn add_action(

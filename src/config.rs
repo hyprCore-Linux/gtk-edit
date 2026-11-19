@@ -114,6 +114,10 @@ pub struct UiConfig {
     pub side_panel_visible: bool,
     pub bottom_panel_visible: bool,
     pub max_recents: u32,
+    /// Documents menu: show the header Dual Panel switch. Off until the user turns it on.
+    pub show_dual_panel: bool,
+    /// Header Dual Panel switch: the second column is open.
+    pub dual_panel: bool,
 }
 
 impl Default for UiConfig {
@@ -125,6 +129,8 @@ impl Default for UiConfig {
             side_panel_visible: false,
             bottom_panel_visible: true,
             max_recents: 5,
+            show_dual_panel: false,
+            dual_panel: false,
         }
     }
 }
