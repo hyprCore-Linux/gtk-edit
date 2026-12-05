@@ -226,8 +226,8 @@ pub struct StateConfig {
 impl Default for StateConfig {
     fn default() -> Self {
         Self {
-            window_width: 650,
-            window_height: 500,
+            window_width: 1028,
+            window_height: 768,
             side_panel_size: 200,
             bottom_panel_size: 200,
             side_panel_page: "documents".into(),

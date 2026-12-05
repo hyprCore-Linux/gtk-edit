@@ -22,7 +22,7 @@ mod tab;
 mod window;
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk4 as gtk;
@@ -206,36 +206,55 @@ fn main() -> glib::ExitCode {
 
     app.connect_command_line(|app, cmdline| {
         let args = cmdline.arguments();
+        let cwd = cmdline.cwd();
         let mut files = Vec::new();
         let mut encoding: Option<String> = None;
         let mut line: Option<i32> = None;
-        let mut i = 1;
+        let mut i = 0;
         while i < args.len() {
             let a = args[i].to_string_lossy();
+            let a = a.trim();
+            if i == 0 && Path::new(&args[i]).file_name().and_then(|n| n.to_str()) == Some("gtk-edit")
+            {
+                i += 1;
+                continue;
+            }
             if a == "--encoding" && i + 1 < args.len() {
                 encoding = Some(args[i + 1].to_string_lossy().to_string());
                 i += 2;
                 continue;
             }
-            if (a == "+" || a.starts_with('+')) && a != "+" {
+            if a.starts_with('+') && a != "+" {
                 if let Ok(n) = a.trim_start_matches('+').parse::<i32>() {
                     line = Some(n);
                 }
                 i += 1;
                 continue;
             }
-            if a.starts_with('-') {
+            if a.starts_with('-') || a.is_empty() {
                 i += 1;
                 continue;
             }
-            files.push(PathBuf::from(a.as_ref()));
+            // A second instance forwards argv to the primary process, whose cwd
+            // is not the terminal the user typed the command in.
+            files.push(crate::io::resolve_cli_path(&args[i], cwd.as_deref()));
             i += 1;
         }
 
-        app.activate();
+        if files.is_empty() {
+            app.activate();
+        }
         let ew = ensure_window(app);
         if !files.is_empty() {
-            open_files(&ew, &files);
+            let mut docs = Vec::new();
+            for path in &files {
+                if path.is_dir() {
+                    ew.sync_terminal_to_dir(path);
+                } else {
+                    docs.push(path.clone());
+                }
+            }
+            open_files(&ew, &docs);
         }
         if let Some(enc) = encoding {
             if let Some(tab) = ew.current_tab() {

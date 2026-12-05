@@ -14,7 +14,9 @@ use sourceview5::prelude::*;
 
 use crate::config::Config;
 use crate::documents_panel::DocumentsPanel;
-use crate::io::{self, disk_mtime, externally_modified, load_path, save_path, show_io_error};
+use crate::io::{
+    self, disk_mtime, externally_modified, load_path, resolve_user_path, save_path, show_io_error,
+};
 use crate::panel::Panel;
 use crate::plugin::{PluginEngine, WindowContext};
 use crate::prefs;
@@ -356,6 +358,19 @@ impl EditorWindow {
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")))
     }
 
+    /// Relative opens follow the focused document’s folder, then this process cwd.
+    fn resolve_open_path(&self, path: &Path) -> PathBuf {
+        let mut bases = Vec::new();
+        let dir = self.focused_document_dir();
+        if dir.is_dir() {
+            bases.push(dir);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            bases.push(cwd);
+        }
+        resolve_user_path(path, &bases)
+    }
+
     /// Keep the bottom terminal in the focused tab's folder (gtk-files style).
     pub fn sync_terminal_cwd(&self) {
         let dir = self.focused_document_dir();
@@ -389,6 +404,8 @@ impl EditorWindow {
     }
 
     pub fn open_path(&self, path: &Path) {
+        let path = self.resolve_open_path(path);
+        let path = path.as_path();
         // Reuse existing tab if open
         for group in self.groups.borrow().iter() {
             for tab in group.tabs.borrow().iter() {

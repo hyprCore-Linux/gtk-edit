@@ -80,13 +80,85 @@ pub fn non_text_message(path: &Path) -> String {
     )
 }
 
+/// Expand `~` / `~/…`. Relative paths stay relative.
+pub fn expand_user_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    let text = text.trim();
+    if text == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    }
+    if let Some(rest) = text.strip_prefix("~/") {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        return home.join(rest);
+    }
+    PathBuf::from(text)
+}
+
+/// Resolve a command-line path. Absolute paths and `file://` URIs stay put.
+/// Relative paths join the terminal working directory, then this process's
+/// directory, so a second instance does not resolve them against Home.
+pub fn resolve_cli_path(arg: &std::ffi::OsStr, cwd: Option<&Path>) -> PathBuf {
+    let text = arg.to_string_lossy();
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("file://") {
+        let path = PathBuf::from(rest.split('?').next().unwrap_or(rest));
+        return path.canonicalize().unwrap_or(path);
+    }
+    let path = expand_user_path(Path::new(text));
+    if path.is_absolute() {
+        return path.canonicalize().unwrap_or(path);
+    }
+    let base = cwd
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let joined = base.join(path);
+    joined.canonicalize().unwrap_or(joined)
+}
+
+/// Resolve a path the user typed. Absolute and `~/` paths stand alone.
+/// Relative paths are tried against `bases` (document folder, then the
+/// caller’s working directory) so `notes.txt` opens next to the current file.
+pub fn resolve_user_path(path: &Path, bases: &[PathBuf]) -> PathBuf {
+    let path = expand_user_path(path);
+    if path.is_absolute() {
+        return path.canonicalize().unwrap_or(path);
+    }
+    for base in bases {
+        let base = if base.is_dir() {
+            base.clone()
+        } else {
+            base.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| base.clone())
+        };
+        let candidate = base.join(&path);
+        if candidate.exists() {
+            return candidate.canonicalize().unwrap_or(candidate);
+        }
+    }
+    if let Some(base) = bases.first() {
+        let base = if base.is_dir() {
+            base.clone()
+        } else {
+            base.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| base.clone())
+        };
+        return base.join(path);
+    }
+    path
+}
+
 pub fn load_path(
     doc: &Document,
     path: &Path,
     cfg: &EditorConfig,
     auto_encodings: &[String],
 ) -> Result<(), String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("Couldn't find “{}”.", path.display()),
+        std::io::ErrorKind::PermissionDenied => {
+            format!("Permission denied for “{}”.", path.display())
+        }
+        _ => format!("Couldn't open “{}”.\n\n{e}", path.display()),
+    })?;
     if is_binary_content(&bytes) {
         return Err(non_text_message(path));
     }
