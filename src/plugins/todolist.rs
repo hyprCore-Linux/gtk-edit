@@ -1,6 +1,6 @@
 //! Todo List — clean status markers and divider lines from the active document
 //! (ported from the gedit todo-list plugin). Ctrl+Shift+R moves marked items
-//! above the dash divider.
+//! above the dash divider and in-progress items just below it.
 
 use gtk4 as gtk;
 use gtk::gio;
@@ -51,7 +51,7 @@ impl WindowActivatable for TodoListPlugin {
         ctx.window.add_action(&move_action);
         ctx.menu_icons.borrow_mut().append(
             &ctx.tools_menu,
-            "Move Marked Todos Above Divider",
+            "Move Marked Todos",
             "win.todo-move-marked",
             "go-up-symbolic",
         );
@@ -76,7 +76,7 @@ fn show_todo_dialog(win: &gtk::ApplicationWindow, status: &gtk::Label) {
     gtk_theme::style_dialog(&dialog);
 
     let hint = gtk::Label::new(Some(
-        "Start cleans status markers (💤 ✓ …) and normalizes divider lines in the active document.\n\nMove Marked (Ctrl+Shift+R) moves items starting with 💤 or ✓ above the ➖️ divider.",
+        "Start cleans status markers (💤 ✓ …) and normalizes divider lines in the active document.\n\nMove Marked (Ctrl+Shift+R) moves items starting with 💤 or ✓ above the ➖️ divider and items starting with ... just below it.",
     ));
     hint.set_wrap(true);
     hint.set_xalign(0.0);
@@ -157,7 +157,14 @@ fn run_move_marked(win: &gtk::ApplicationWindow, status: &gtk::Label) {
     buffer.place_cursor(&buffer.iter_at_offset(offset));
     tab.view
         .scroll_to_mark(&buffer.get_insert(), 0.1, true, 0.0, 0.1);
-    status.set_text(&format!("Moved {} todo item(s) above the divider", moved.count));
+    let message = match (moved.count, moved.in_progress) {
+        (above, 0) => format!("Moved {above} todo item(s) above the divider"),
+        (0, below) => format!("Moved {below} in-progress item(s) below the divider"),
+        (above, below) => format!(
+            "Moved {above} todo item(s) above the divider and {below} in-progress item(s) below it"
+        ),
+    };
+    status.set_text(&message);
 }
 
 struct MovedItems {
@@ -165,6 +172,7 @@ struct MovedItems {
     start: usize,
     tail: String,
     count: usize,
+    in_progress: usize,
 }
 
 fn is_blank(line: &str) -> bool {
@@ -181,12 +189,50 @@ fn is_marked(line: &str) -> bool {
     line.trim_start().starts_with(['💤', '✓'])
 }
 
+fn is_in_progress(line: &str) -> bool {
+    line.trim_start().starts_with("...")
+}
+
 fn indent_of(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
-/// Move every 💤 / ✓ item below the dash divider to just above it, keeping
-/// their order. More deeply indented lines under an item travel with it.
+/// End (exclusive) of the item at `lines[start]`, including its children.
+fn item_end(lines: &[&str], start: usize) -> usize {
+    let indent = indent_of(lines[start]);
+    let mut end = start + 1;
+    for (j, line) in lines.iter().enumerate().skip(end) {
+        if !is_blank(line) {
+            if indent_of(line) <= indent {
+                break;
+            }
+            end = j + 1;
+        }
+    }
+    end
+}
+
+/// Copy an item, lining nested items up with the top level.
+fn lift<'a>(item: &[&'a str], base: usize) -> Vec<&'a str> {
+    let shift = indent_of(item[0]) - base;
+    item.iter()
+        .map(|l| if is_blank(l) { "" } else { &l[shift..] })
+        .collect()
+}
+
+/// Drop the separator that followed a removed item so gaps don't pile up.
+fn skip_separator(lines: &[&str], mut i: usize, kept: &[&str]) -> usize {
+    if kept.last().map_or(true, |l| is_blank(l)) {
+        while i < lines.len() && is_blank(lines[i]) {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Move every 💤 / ✓ item below the dash divider to just above it and every
+/// ... item to just below it, keeping their order. More deeply indented
+/// lines under an item travel with it.
 fn move_marked_above_divider(text: &str) -> Result<MovedItems, &'static str> {
     let lines: Vec<&str> = text.split('\n').collect();
     let Some(divider) = lines.iter().position(|l| is_dash_divider(l)) else {
@@ -214,56 +260,83 @@ fn move_marked_above_divider(text: &str) -> Result<MovedItems, &'static str> {
     let gap = spaced * 2 >= top_level;
 
     let mut items: Vec<Vec<&str>> = Vec::new();
+    let mut progress: Vec<Vec<&str>> = Vec::new();
     let mut rest: Vec<&str> = Vec::new();
+    // Index in `rest` where in-progress items go: after any that are
+    // already in place directly below the divider.
+    let mut slot: Option<usize> = None;
+    let mut placed_end = 0;
     let mut i = 0;
     while i < body.len() {
         let line = body[i];
-        if !is_marked(line) {
-            rest.push(line);
-            i += 1;
+        if is_marked(line) {
+            let end = item_end(body, i);
+            items.push(lift(&body[i..end], base));
+            i = skip_separator(body, end, &rest);
             continue;
         }
-        let indent = indent_of(line);
-        let mut end = i + 1;
-        let mut j = end;
-        while j < body.len() {
-            if !is_blank(body[j]) {
-                if indent_of(body[j]) <= indent {
-                    break;
+        if slot.is_none() && i >= placed_end && !is_blank(line) {
+            if is_in_progress(line) {
+                placed_end = item_end(body, i);
+            } else {
+                slot = Some(rest.len());
+            }
+        }
+        if slot.is_some() && is_in_progress(line) {
+            let end = item_end(body, i);
+            let block = &body[i..end];
+            // Marked children still go above the divider.
+            let mut kept = vec![block[0]];
+            let mut j = 1;
+            while j < block.len() {
+                if is_marked(block[j]) {
+                    let child_end = item_end(block, j);
+                    items.push(lift(&block[j..child_end], base));
+                    j = skip_separator(block, child_end, &kept);
+                } else {
+                    kept.push(block[j]);
+                    j += 1;
                 }
-                end = j + 1;
             }
-            j += 1;
-        }
-        // Line nested items up with the top level.
-        let shift = indent - base;
-        items.push(
-            body[i..end]
-                .iter()
-                .map(|l| if is_blank(l) { "" } else { &l[shift..] })
-                .collect(),
-        );
-        i = end;
-        // Drop the separator that followed the item so gaps don't pile up.
-        if rest.last().map_or(true, |l| is_blank(l)) {
-            while i < body.len() && is_blank(body[i]) {
-                i += 1;
+            while kept.last().is_some_and(|l| is_blank(l)) {
+                kept.pop();
             }
+            progress.push(lift(&kept, base));
+            i = skip_separator(body, end, &rest);
+            continue;
         }
+        rest.push(line);
+        i += 1;
     }
 
-    if items.is_empty() {
-        return Err("No 💤 or ✓ items below the divider");
+    if items.is_empty() && progress.is_empty() {
+        return Err("No todo items to move below the divider");
+    }
+
+    if let (Some(at), false) = (slot, progress.is_empty()) {
+        let mut moved: Vec<&str> = Vec::new();
+        if gap && at > 0 && !is_blank(rest[at - 1]) {
+            moved.push("");
+        }
+        for item in &progress {
+            moved.extend(item);
+            if gap {
+                moved.push("");
+            }
+        }
+        rest.splice(at..at, moved);
     }
 
     let mut out: Vec<&str> = Vec::new();
-    if gap {
-        out.push("");
-    }
-    for item in &items {
-        out.extend(item);
+    if !items.is_empty() {
         if gap {
             out.push("");
+        }
+        for item in &items {
+            out.extend(item);
+            if gap {
+                out.push("");
+            }
         }
     }
     out.push(lines[divider]);
@@ -273,6 +346,7 @@ fn move_marked_above_divider(text: &str) -> Result<MovedItems, &'static str> {
         start: lines[..divider].iter().map(|l| l.len() + 1).sum(),
         tail: out.join("\n"),
         count: items.len(),
+        in_progress: progress.len(),
     })
 }
 
@@ -319,7 +393,7 @@ pub fn factory() -> (PluginInfo, crate::plugin::activatable::PluginFactory) {
     let i = info(
         "todolist",
         "Todo List",
-        "Simple TODO helper that cleans status markers and divider lines (Ctrl+R) or moves marked items above the divider (Ctrl+Shift+R).",
+        "Simple TODO helper that cleans status markers and divider lines (Ctrl+R) or arranges marked items around the divider (Ctrl+Shift+R).",
     );
     make_factory(i.clone(), move || Box::new(TodoListPlugin { info: i.clone() }))
 }
@@ -338,7 +412,7 @@ mod tests {
         let d = long_dash_line();
         let b = long_block_line();
         let input = format!("notes\n\n{b}\n{d}\n\n    💤 a\n    \n    b\n\n    ✓ c\n\n    ...d\n");
-        let want = format!("notes\n\n{b}\n\n    💤 a\n\n    ✓ c\n\n{d}\n\n    b\n\n    ...d\n");
+        let want = format!("notes\n\n{b}\n\n    💤 a\n\n    ✓ c\n\n{d}\n\n    ...d\n\n    b\n");
         assert_eq!(apply(&input), want);
         assert!(move_marked_above_divider(&want).is_err());
     }
@@ -355,6 +429,23 @@ mod tests {
     fn compact_list_stays_compact() {
         let d = long_dash_line();
         assert_eq!(apply(&format!("{d}\na\n✓ b\nc")), format!("✓ b\n{d}\na\nc"));
+    }
+
+    #[test]
+    fn moves_in_progress_items_below_divider() {
+        let d = long_dash_line();
+        let input = format!("\n{d}\n\n    ...a\n\n    b...\n\n    ....c\n        child\n\n    e\n\n    ...f\n");
+        let want = format!("\n{d}\n\n    ...a\n\n    ....c\n        child\n\n    ...f\n\n    b...\n\n    e\n");
+        assert_eq!(apply(&input), want);
+        assert!(move_marked_above_divider(&want).is_err());
+    }
+
+    #[test]
+    fn splits_marked_children_from_in_progress_items() {
+        let d = long_dash_line();
+        let input = format!("{d}\n✓ a\n...b\n  ✓ c\nd\n  ...e\n...f\n  g\n  💤 h");
+        let want = format!("✓ a\n✓ c\n💤 h\n{d}\n...b\n...e\n...f\n  g\nd");
+        assert_eq!(apply(&input), want);
     }
 
     #[test]

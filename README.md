@@ -126,7 +126,7 @@ binary-compatible with upstream gedit/libpeas Python or C plugins.
 | Ctrl+Alt+O | Quick Open (plugin) |
 | Ctrl+B | Expand snippet (plugin) |
 | Ctrl+R | Todo List cleanup (plugin) |
-| Ctrl+Shift+R | Move 💤 and ✓ todo items above the divider (plugin) |
+| Ctrl+Shift+R | Move 💤 and ✓ todo items above the divider and ... items just below it (plugin) |
 
 ## Source mapping
 
