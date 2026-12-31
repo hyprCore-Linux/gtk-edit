@@ -2,6 +2,7 @@
 
 mod config;
 mod document;
+mod recent_host;
 mod documents_panel;
 #[allow(dead_code)]
 mod encodings;

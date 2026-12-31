@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::recent_host::{group_by_host, RecentEntry};
+
 pub fn config_dir() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -220,7 +222,12 @@ pub struct StateConfig {
     pub side_panel_page: String,
     pub search_history: Vec<String>,
     pub replace_history: Vec<String>,
-    pub recent_files: Vec<String>,
+    /// Recent files as `{ hostname = [path, ...] }` so each machine keeps its own list.
+    #[serde(
+        serialize_with = "crate::recent_host::serialize_recent_files",
+        deserialize_with = "crate::recent_host::deserialize_recent_files"
+    )]
+    pub recent_files: Vec<RecentEntry>,
 }
 
 impl Default for StateConfig {
@@ -267,6 +274,7 @@ impl Config {
                             c.state.bottom_panel_size = 200;
                         }
                         c.state.bottom_panel_size = c.state.bottom_panel_size.clamp(120, 480);
+                        c.state.recent_files = group_by_host(c.state.recent_files);
                         return c;
                     }
                     Err(e) => eprintln!("gtk-edit: failed to parse {}: {e}", path.display()),
@@ -282,18 +290,36 @@ impl Config {
     pub fn save(&self) -> Result<(), String> {
         let dir = config_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let s = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut to_write = self.clone();
+        to_write.state.recent_files = group_by_host(to_write.state.recent_files);
+        let s = toml::to_string_pretty(&to_write).map_err(|e| e.to_string())?;
         fs::write(config_path(), s).map_err(|e| e.to_string())
     }
 
     pub fn add_recent(&mut self, path: &Path) {
         let s = path.to_string_lossy().to_string();
-        self.state.recent_files.retain(|p| p != &s);
-        self.state.recent_files.insert(0, s);
+        self.state
+            .recent_files
+            .retain(|entry| !(entry.is_current_host() && entry.path == s));
+        let insert_at = self
+            .state
+            .recent_files
+            .iter()
+            .position(|entry| entry.is_current_host())
+            .unwrap_or(0);
+        self.state
+            .recent_files
+            .insert(insert_at, RecentEntry::new(s));
         let max = self.ui.max_recents as usize;
-        if self.state.recent_files.len() > max {
-            self.state.recent_files.truncate(max);
-        }
+        let mut kept_current = 0usize;
+        self.state.recent_files.retain(|entry| {
+            if !entry.is_current_host() {
+                return true;
+            }
+            kept_current += 1;
+            kept_current <= max
+        });
+        self.state.recent_files = group_by_host(std::mem::take(&mut self.state.recent_files));
     }
 
     pub fn push_search_history(&mut self, term: &str) {

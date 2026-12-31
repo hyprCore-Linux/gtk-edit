@@ -54,7 +54,10 @@ bottom_panel_size = 360
 side_panel_page = "documents"
 search_history = []
 replace_history = []
-recent_files = []
+# Each machine keeps its own list: hostname = [path, ...]
+[state.recent_files]
+# khinds-laptop = []
+# khinds-workstation = []
 
 [session]
 restore_on_startup = true
